@@ -9,12 +9,16 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 
-#include <linux/blk-mq.h>
 #include <linux/delay.h>
 #include "blk.h"
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
-#include "blk-mq-tag.h"
+
+#undef CREATE_TRACE_POINTS
+#include <trace/hooks/blk.h>
+
+#include <linux/android_kabi.h>
+ANDROID_KABI_DECLONLY(trace_eval_map);
 
 /*
  * Recalculate wakeup batch when tag is shared by hctx.
@@ -40,6 +44,8 @@ static void blk_mq_update_wake_batch(struct blk_mq_tags *tags,
 void __blk_mq_tag_busy(struct blk_mq_hw_ctx *hctx)
 {
 	unsigned int users;
+	unsigned long flags;
+	struct blk_mq_tags *tags = hctx->tags;
 
 	/*
 	 * calling test_bit() prior to test_and_set_bit() is intentional,
@@ -57,9 +63,11 @@ void __blk_mq_tag_busy(struct blk_mq_hw_ctx *hctx)
 			return;
 	}
 
-	users = atomic_inc_return(&hctx->tags->active_queues);
-
-	blk_mq_update_wake_batch(hctx->tags, users);
+	spin_lock_irqsave(&tags->lock, flags);
+	users = tags->active_queues + 1;
+	WRITE_ONCE(tags->active_queues, users);
+	blk_mq_update_wake_batch(tags, users);
+	spin_unlock_irqrestore(&tags->lock, flags);
 }
 
 /*
@@ -92,9 +100,11 @@ void __blk_mq_tag_idle(struct blk_mq_hw_ctx *hctx)
 			return;
 	}
 
-	users = atomic_dec_return(&tags->active_queues);
-
+	spin_lock_irq(&tags->lock);
+	users = tags->active_queues - 1;
+	WRITE_ONCE(tags->active_queues, users);
 	blk_mq_update_wake_batch(tags, users);
+	spin_unlock_irq(&tags->lock);
 
 	blk_mq_tag_wakeup_all(tags, false);
 }
@@ -177,6 +187,7 @@ unsigned int blk_mq_get_tag(struct blk_mq_alloc_data *data)
 			break;
 
 		bt_prev = bt;
+		trace_android_rvh_blk_mq_get_tag(NULL);
 		io_schedule();
 
 		sbitmap_finish_wait(bt, ws, &wait);
@@ -605,10 +616,19 @@ int blk_mq_tag_update_depth(struct blk_mq_hw_ctx *hctx,
 	 * a new set of tags before freeing the old one.
 	 */
 	if (tdepth > tags->nr_tags) {
-		struct blk_mq_tag_set *set = hctx->queue->tag_set;
+		struct request_queue *q = hctx->queue;
+		struct blk_mq_tag_set *set = q->tag_set;
 		struct blk_mq_tags *new;
 
 		if (!can_grow)
+			return -EINVAL;
+
+		/*
+		 * Restrict the queue depth if ZWOR is supported and an I/O
+		 * scheduler has been configured to prevent deadlocks.
+		 */
+		if (blk_use_zwor(q) && hctx->sched_tags &&
+		    tdepth > q->tag_set->queue_depth)
 			return -EINVAL;
 
 		/*

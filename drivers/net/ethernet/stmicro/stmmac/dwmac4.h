@@ -44,6 +44,7 @@
 #define GMAC_MDIO_DATA			0x00000204
 #define GMAC_GPIO_STATUS		0x0000020C
 #define GMAC_ARP_ADDR			0x00000210
+#define GMAC_EXT_CFG1			0x00000238
 #define GMAC_ADDR_HIGH(reg)		(0x300 + reg * 8)
 #define GMAC_ADDR_LOW(reg)		(0x304 + reg * 8)
 #define GMAC_L3L4_CTRL(reg)		(0x900 + (reg) * 0x30)
@@ -284,6 +285,10 @@ enum power_event {
 #define GMAC_HW_FEAT_DVLAN		BIT(5)
 #define GMAC_HW_FEAT_NRVF		GENMASK(2, 0)
 
+/* MAC extended config 1 */
+#define GMAC_CONFIG1_SAVE_EN		BIT(24)
+#define GMAC_CONFIG1_SPLM(v)		FIELD_PREP(GENMASK(9, 8), v)
+
 /* GMAC GPIO Status reg */
 #define GMAC_GPO0			BIT(16)
 #define GMAC_GPO1			BIT(17)
@@ -332,17 +337,11 @@ enum power_event {
 
 #define MTL_RXQ_DMA_MAP0		0x00000c30 /* queue 0 to 3 */
 #define MTL_RXQ_DMA_MAP1		0x00000c34 /* queue 4 to 7 */
-#define MTL_RXQ_DMA_Q04MDMACH_MASK	GENMASK(3, 0)
-#define MTL_RXQ_DMA_Q04MDMACH(x)	((x) << 0)
-#define MTL_RXQ_DMA_QXMDMACH_MASK(x)	GENMASK(11 + (8 * ((x) - 1)), 8 * (x))
+#define MTL_RXQ_DMA_QXMDMACH_MASK(x)	(0xf << 8 * (x))
 #define MTL_RXQ_DMA_QXMDMACH(chan, q)	((chan) << (8 * (q)))
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_CHAN_BASE_ADDR		0x00008000
-#define MTL_CHAN_BASE_OFFSET		0x1000
-#else
+
 #define MTL_CHAN_BASE_ADDR		0x00000d00
 #define MTL_CHAN_BASE_OFFSET		0x40
-#endif
 
 static inline u32 mtl_chanx_base_addr(const struct dwmac4_addrs *addrs,
 				      const u32 x)
@@ -404,13 +403,8 @@ static inline u32 mtl_chanx_base_addr(const struct dwmac4_addrs *addrs,
 #define MTL_OP_MODE_RTC_128		(3 << MTL_OP_MODE_RTC_SHIFT)
 
 /* MTL ETS Control register */
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_ETS_CTRL_BASE_ADDR		0x00008010
-#define MTL_ETS_CTRL_BASE_OFFSET	0x1000
-#else
 #define MTL_ETS_CTRL_BASE_ADDR		0x00000d10
 #define MTL_ETS_CTRL_BASE_OFFSET	0x40
-#endif
 
 static inline u32 mtl_etsx_ctrl_base_addr(const struct dwmac4_addrs *addrs,
 					  const u32 x)
@@ -429,13 +423,8 @@ static inline u32 mtl_etsx_ctrl_base_addr(const struct dwmac4_addrs *addrs,
 #define MTL_ETS_CTRL_AVALG		BIT(2)
 
 /* MTL Queue Quantum Weight */
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_TXQ_WEIGHT_BASE_ADDR	0x00008018
-#define MTL_TXQ_WEIGHT_BASE_OFFSET	0x1000
-#else
 #define MTL_TXQ_WEIGHT_BASE_ADDR	0x00000d18
 #define MTL_TXQ_WEIGHT_BASE_OFFSET	0x40
-#endif
 
 static inline u32 mtl_txqx_weight_base_addr(const struct dwmac4_addrs *addrs,
 					    const u32 x)
@@ -453,13 +442,8 @@ static inline u32 mtl_txqx_weight_base_addr(const struct dwmac4_addrs *addrs,
 #define MTL_TXQ_WEIGHT_ISCQW_MASK	GENMASK(20, 0)
 
 /* MTL sendSlopeCredit register */
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_SEND_SLP_CRED_BASE_ADDR	0x0000801c
-#define MTL_SEND_SLP_CRED_OFFSET	0x1000
-#else
 #define MTL_SEND_SLP_CRED_BASE_ADDR	0x00000d1c
 #define MTL_SEND_SLP_CRED_OFFSET	0x40
-#endif
 
 static inline u32 mtl_send_slp_credx_base_addr(const struct dwmac4_addrs *addrs,
 					       const u32 x)
@@ -477,13 +461,8 @@ static inline u32 mtl_send_slp_credx_base_addr(const struct dwmac4_addrs *addrs,
 #define MTL_SEND_SLP_CRED_SSC_MASK	GENMASK(13, 0)
 
 /* MTL hiCredit register */
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_HIGH_CRED_BASE_ADDR		0x00008020
-#define MTL_HIGH_CRED_OFFSET		0x1000
-#else
 #define MTL_HIGH_CRED_BASE_ADDR		0x00000d20
 #define MTL_HIGH_CRED_OFFSET		0x40
-#endif
 
 static inline u32 mtl_high_credx_base_addr(const struct dwmac4_addrs *addrs,
 					   const u32 x)
@@ -501,13 +480,8 @@ static inline u32 mtl_high_credx_base_addr(const struct dwmac4_addrs *addrs,
 #define MTL_HIGH_CRED_HC_MASK		GENMASK(28, 0)
 
 /* MTL loCredit register */
-#if IS_ENABLED(CONFIG_DWMAC_QCOM_VER3)
-#define MTL_LOW_CRED_BASE_ADDR		0x00008024
-#define MTL_LOW_CRED_OFFSET		0x1000
-#else
 #define MTL_LOW_CRED_BASE_ADDR		0x00000d24
 #define MTL_LOW_CRED_OFFSET		0x40
-#endif
 
 static inline u32 mtl_low_credx_base_addr(const struct dwmac4_addrs *addrs,
 					  const u32 x)
@@ -604,8 +578,6 @@ static inline u32 mtl_low_credx_base_addr(const struct dwmac4_addrs *addrs,
 #define GMAC_PHYIF_CTRLSTATUS_LNKSTS		BIT(19)
 #define GMAC_PHYIF_CTRLSTATUS_JABTO		BIT(20)
 #define GMAC_PHYIF_CTRLSTATUS_FALSECARDET	BIT(21)
-/* LNKMOD */
-#define GMAC_PHYIF_CTRLSTATUS_LNKMOD_MASK	0x1
 /* LNKSPEED */
 #define GMAC_PHYIF_CTRLSTATUS_SPEED_125		0x2
 #define GMAC_PHYIF_CTRLSTATUS_SPEED_25		0x1

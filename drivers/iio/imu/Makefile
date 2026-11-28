@@ -15,6 +15,7 @@ adis_lib-$(CONFIG_IIO_ADIS_LIB_BUFFER) += adis_buffer.o
 obj-$(CONFIG_IIO_ADIS_LIB) += adis_lib.o
 
 obj-y += bmi160/
+obj-y += bmi323/
 obj-y += bno055/
 
 obj-$(CONFIG_FXOS8700) += fxos8700_core.o
@@ -28,4 +29,3 @@ obj-$(CONFIG_KMX61) += kmx61.o
 
 obj-y += st_lsm6dsx/
 obj-y += st_lsm9ds0/
-obj-y += st_asm330lhhx/

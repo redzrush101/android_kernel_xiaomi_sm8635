@@ -12,7 +12,6 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
-#include <linux/soc/qcom/qcom_hwspinlock.h>
 #include <linux/regmap.h>
 
 #include "hwspinlock_internal.h"
@@ -25,43 +24,6 @@ struct qcom_hwspinlock_of_data {
 	u32 stride;
 	const struct regmap_config *regmap_config;
 };
-
-/**
- * qcom_hwspinlock_bust() - bust qcom specific hwspinlock
- * @hwlock: a previously-acquired hwspinlock which we want to bust
- * @id: identifier of the remote lock holder, if applicable
- *
- * This function will bust a hwspinlock that was previously acquired as
- * long as the current owner of the lock matches the id given by the caller.
- *
- * Context: Process context.
- *
- * Returns: 0 on success, or error if bust operation fails
- */
-int qcom_hwspinlock_bust(struct hwspinlock *lock, unsigned int id)
-{
-	struct regmap_field *field = lock->priv;
-	u32 owner;
-	int ret;
-
-	ret = regmap_field_read(field, &owner);
-	if (ret) {
-		pr_err("%s: unable to query spinlock owner\n", __func__);
-		return ret;
-	}
-
-	if (owner != id)
-		return 0;
-
-	ret = regmap_field_write(field, 0);
-	if (ret) {
-		pr_err("%s: failed to bust spinlock\n", __func__);
-		return ret;
-	}
-
-	return 0;
-}
-EXPORT_SYMBOL_GPL(qcom_hwspinlock_bust);
 
 static int qcom_hwspinlock_trylock(struct hwspinlock *lock)
 {
@@ -102,9 +64,34 @@ static void qcom_hwspinlock_unlock(struct hwspinlock *lock)
 		pr_err("%s: failed to unlock spinlock\n", __func__);
 }
 
+static int qcom_hwspinlock_bust(struct hwspinlock *lock, unsigned int id)
+{
+	struct regmap_field *field = lock->priv;
+	u32 owner;
+	int ret;
+
+	ret = regmap_field_read(field, &owner);
+	if (ret) {
+		dev_err(lock->bank->dev, "unable to query spinlock owner\n");
+		return ret;
+	}
+
+	if (owner != id)
+		return 0;
+
+	ret = regmap_field_write(field, 0);
+	if (ret) {
+		dev_err(lock->bank->dev, "failed to bust spinlock\n");
+		return ret;
+	}
+
+	return 0;
+}
+
 static const struct hwspinlock_ops qcom_hwspinlock_ops = {
 	.trylock	= qcom_hwspinlock_trylock,
 	.unlock		= qcom_hwspinlock_unlock,
+	.bust		= qcom_hwspinlock_bust,
 };
 
 static const struct regmap_config sfpb_mutex_config = {
@@ -153,7 +140,6 @@ static const struct of_device_id qcom_hwspinlock_of_match[] = {
 	{ .compatible = "qcom,sfpb-mutex", .data = &of_sfpb_mutex },
 	{ .compatible = "qcom,tcsr-mutex", .data = &of_tcsr_mutex },
 	{ .compatible = "qcom,apq8084-tcsr-mutex", .data = &of_msm8226_tcsr_mutex },
-	{ .compatible = "qcom,ipq6018-tcsr-mutex", .data = &of_msm8226_tcsr_mutex },
 	{ .compatible = "qcom,msm8226-tcsr-mutex", .data = &of_msm8226_tcsr_mutex },
 	{ .compatible = "qcom,msm8974-tcsr-mutex", .data = &of_msm8226_tcsr_mutex },
 	{ .compatible = "qcom,msm8994-tcsr-mutex", .data = &of_msm8226_tcsr_mutex },
@@ -216,7 +202,6 @@ static struct regmap *qcom_hwspinlock_probe_mmio(struct platform_device *pdev,
 static int qcom_hwspinlock_probe(struct platform_device *pdev)
 {
 	struct hwspinlock_device *bank;
-	struct reg_field field;
 	struct regmap *regmap;
 	size_t array_size;
 	u32 stride;
@@ -238,12 +223,12 @@ static int qcom_hwspinlock_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, bank);
 
 	for (i = 0; i < QCOM_MUTEX_NUM_LOCKS; i++) {
-		field.reg = base + i * stride;
-		field.lsb = 0;
-		field.msb = 31;
+		struct reg_field field = REG_FIELD(base + i * stride, 0, 31);
 
 		bank->lock[i].priv = devm_regmap_field_alloc(&pdev->dev,
 							     regmap, field);
+		if (IS_ERR(bank->lock[i].priv))
+			return PTR_ERR(bank->lock[i].priv);
 	}
 
 	return devm_hwspin_lock_register(&pdev->dev, bank, &qcom_hwspinlock_ops,

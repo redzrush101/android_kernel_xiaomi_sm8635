@@ -84,8 +84,6 @@ void s2idle_set_ops(const struct platform_s2idle_ops *ops)
 	unlock_system_sleep(sleep_flags);
 }
 
-extern void thaw_fingerprintd(void);
-
 static void s2idle_begin(void)
 {
 	s2idle_state = S2IDLE_STATE_NONE;
@@ -381,7 +379,6 @@ static int suspend_prepare(suspend_state_t state)
 		return 0;
 
 	log_suspend_abort_reason("One or more tasks refusing to freeze");
-	suspend_stats.failed_freeze++;
 	dpm_save_failed_step(SUSPEND_FREEZE);
 	pm_notifier_call_chain(PM_POST_SUSPEND);
  Restore:
@@ -447,6 +444,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
 	if (state == PM_SUSPEND_TO_IDLE) {
 		s2idle_loop();
+		pm_print_wakeup_irq();
 		goto Platform_wake;
 	}
 
@@ -482,12 +480,12 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	arch_suspend_enable_irqs();
 	BUG_ON(irqs_disabled());
 
+	pm_print_wakeup_irq();
+
  Enable_cpus:
 	pm_sleep_enable_secondary_cpus();
 
  Platform_wake:
-	thaw_fingerprintd();
-
 	platform_resume_noirq(state);
 	dpm_resume_noirq(PMSG_RESUME);
 
@@ -499,6 +497,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
  Platform_finish:
 	platform_resume_finish(state);
+	pm_print_wakeup_irq();
 	return error;
 }
 
@@ -541,7 +540,6 @@ int suspend_devices_and_enter(suspend_state_t state)
 	} while (!error && !wakeup && platform_suspend_again(state));
 
  Resume_devices:
-	trace_android_vh_resume_begin(NULL);
 	suspend_test_start();
 	dpm_resume_end(PMSG_RESUME);
 	suspend_test_finish("resume devices");

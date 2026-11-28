@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/bitfield.h>
@@ -11,8 +10,7 @@
 #include <linux/mailbox_controller.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
-#include <linux/suspend.h>
-#include <linux/notifier.h>
+#include <linux/spinlock.h>
 
 #include <dt-bindings/mailbox/qcom-ipcc.h>
 
@@ -37,7 +35,6 @@
 struct qcom_ipcc_chan_info {
 	u16 client_id;
 	u16 signal_id;
-	u16 is_signal_enabled;
 };
 
 /**
@@ -60,8 +57,6 @@ struct qcom_ipcc {
 	struct mbox_controller mbox;
 	int num_chans;
 	int irq;
-	struct notifier_block hibernate_notif_block;
-	bool needs_unmasking;
 };
 
 static inline struct qcom_ipcc *to_qcom_ipcc(struct mbox_controller *mbox)
@@ -94,31 +89,11 @@ static irqreturn_t qcom_ipcc_irq_fn(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void qcom_ipcc_update_irq_status(struct qcom_ipcc *ipcc,
-		irq_hw_number_t hwirq, bool is_enabled)
-{
-	struct qcom_ipcc_chan_info *qcom_ipcc_chan_info;
-	int chan_id;
-
-	for (chan_id = 0; chan_id < ipcc->num_chans; chan_id++) {
-		qcom_ipcc_chan_info = ipcc->chans[chan_id].con_priv;
-		if (!qcom_ipcc_chan_info)
-			break;
-
-		if (qcom_ipcc_chan_info->client_id == FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq) &&
-			qcom_ipcc_chan_info->signal_id == FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq)) {
-			qcom_ipcc_chan_info->is_signal_enabled = is_enabled;
-			break;
-		}
-	}
-}
-
 static void qcom_ipcc_mask_irq(struct irq_data *irqd)
 {
 	struct qcom_ipcc *ipcc = irq_data_get_irq_chip_data(irqd);
 	irq_hw_number_t hwirq = irqd_to_hwirq(irqd);
 
-	qcom_ipcc_update_irq_status(ipcc, hwirq, 0);
 	writel(hwirq, ipcc->base + IPCC_REG_RECV_SIGNAL_DISABLE);
 }
 
@@ -127,7 +102,6 @@ static void qcom_ipcc_unmask_irq(struct irq_data *irqd)
 	struct qcom_ipcc *ipcc = irq_data_get_irq_chip_data(irqd);
 	irq_hw_number_t hwirq = irqd_to_hwirq(irqd);
 
-	qcom_ipcc_update_irq_status(ipcc, hwirq, 1);
 	writel(hwirq, ipcc->base + IPCC_REG_RECV_SIGNAL_ENABLE);
 }
 
@@ -176,6 +150,9 @@ static int qcom_ipcc_mbox_send_data(struct mbox_chan *chan, void *data)
 	struct qcom_ipcc_chan_info *mchan = chan->con_priv;
 	u32 hwirq;
 
+	if (!mchan)
+		return -EINVAL;
+
 	hwirq = qcom_ipcc_get_hwirq(mchan->client_id, mchan->signal_id);
 	writel(hwirq, ipcc->base + IPCC_REG_SEND_ID);
 
@@ -184,6 +161,8 @@ static int qcom_ipcc_mbox_send_data(struct mbox_chan *chan, void *data)
 
 static void qcom_ipcc_mbox_shutdown(struct mbox_chan *chan)
 {
+	guard(spinlock_irqsave)(&chan->lock);
+
 	chan->con_priv = NULL;
 }
 
@@ -192,7 +171,7 @@ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
 {
 	struct qcom_ipcc *ipcc = to_qcom_ipcc(mbox);
 	struct qcom_ipcc_chan_info *mchan;
-	struct mbox_chan *chan;
+	struct mbox_chan *chan, *free_chan = NULL;
 	struct device *dev;
 	int chan_id;
 
@@ -205,15 +184,20 @@ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
 		chan = &ipcc->chans[chan_id];
 		mchan = chan->con_priv;
 
-		if (!mchan)
-			break;
-		else if (mchan->client_id == ph->args[0] &&
-				mchan->signal_id == ph->args[1])
+		if (!mchan) {
+			/* Keep scanning past holes to reject duplicate channel requests. */
+			if (!free_chan)
+				free_chan = chan;
+		} else if (mchan->client_id == ph->args[0] &&
+				mchan->signal_id == ph->args[1]) {
 			return ERR_PTR(-EBUSY);
+		}
 	}
 
-	if (chan_id >= mbox->num_chans)
+	if (!free_chan)
 		return ERR_PTR(-EBUSY);
+
+	chan = free_chan;
 
 	mchan = devm_kzalloc(dev, sizeof(*mchan), GFP_KERNEL);
 	if (!mchan)
@@ -280,42 +264,11 @@ static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
 	return devm_mbox_controller_register(dev, mbox);
 }
 
-static void qcom_ipcc_restore_unmask_irq(struct device *dev)
-{
-	struct qcom_ipcc_chan_info *qcom_ipcc_chan_info;
-	int chan_id;
-	u32 packed_id;
-	struct qcom_ipcc *ipcc = dev_get_drvdata(dev);
-
-	if (!ipcc || !ipcc->num_chans)
-		return;
-
-	for (chan_id = 0; chan_id < ipcc->num_chans; chan_id++) {
-		qcom_ipcc_chan_info = ipcc->chans[chan_id].con_priv;
-		if (!qcom_ipcc_chan_info)
-			break;
-
-		packed_id = qcom_ipcc_get_hwirq(qcom_ipcc_chan_info->client_id,
-				qcom_ipcc_chan_info->signal_id);
-		if (qcom_ipcc_chan_info->is_signal_enabled) {
-			dev_dbg(dev,
-				"%s: restore 0x%lx for client_id: %u signal_id: %u\n",
-				__func__, packed_id, qcom_ipcc_chan_info->client_id,
-				qcom_ipcc_chan_info->signal_id);
-			writel(packed_id,
-				ipcc->base + IPCC_REG_RECV_SIGNAL_ENABLE);
-		}
-	}
-}
-
 static int qcom_ipcc_pm_resume(struct device *dev)
 {
 	struct qcom_ipcc *ipcc = dev_get_drvdata(dev);
 	u32 hwirq;
 	int virq;
-
-	if ((pm_suspend_target_state == PM_SUSPEND_MEM) || ipcc->needs_unmasking)
-		qcom_ipcc_restore_unmask_irq(dev);
 
 	hwirq = readl(ipcc->base + IPCC_REG_RECV_ID);
 	if (hwirq == IPCC_NO_PENDING_IRQ)
@@ -329,23 +282,9 @@ static int qcom_ipcc_pm_resume(struct device *dev)
 	return 0;
 }
 
-static int qcom_ipcc_hibernation_cb(struct notifier_block *nb,
-				unsigned long event, void *dummy)
-{
-	struct qcom_ipcc *ipcc = container_of(nb, struct qcom_ipcc, hibernate_notif_block);
-
-	if (event == PM_HIBERNATION_PREPARE)
-		ipcc->needs_unmasking = true;
-	else if (event ==  PM_POST_HIBERNATION)
-		ipcc->needs_unmasking = false;
-	return NOTIFY_OK;
-}
-
 static int qcom_ipcc_probe(struct platform_device *pdev)
 {
 	struct qcom_ipcc *ipcc;
-	static int id;
-	char *name;
 	int ret;
 
 	ipcc = devm_kzalloc(&pdev->dev, sizeof(*ipcc), GFP_KERNEL);
@@ -362,10 +301,6 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 	if (ipcc->irq < 0)
 		return ipcc->irq;
 
-	name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "ipcc_%d", id++);
-	if (!name)
-		return -ENOMEM;
-
 	ipcc->irq_domain = irq_domain_add_tree(pdev->dev.of_node,
 					       &qcom_ipcc_irq_ops, ipcc);
 	if (!ipcc->irq_domain)
@@ -377,41 +312,27 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 
 	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
-			       IRQF_NO_THREAD, name, ipcc);
+			       IRQF_NO_THREAD, dev_name(&pdev->dev), ipcc);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Failed to register the irq: %d\n", ret);
-		goto err_req_irq;
-	}
-
-	ipcc->hibernate_notif_block.notifier_call = qcom_ipcc_hibernation_cb;
-	ret = register_pm_notifier(&ipcc->hibernate_notif_block);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to register PM notifier: %d\n", ret);
-		goto err_req_irq;
+		goto err_mbox;
 	}
 
 	platform_set_drvdata(pdev, ipcc);
 
 	return 0;
 
-err_req_irq:
-	if (ipcc->num_chans)
-		mbox_controller_unregister(&ipcc->mbox);
 err_mbox:
 	irq_domain_remove(ipcc->irq_domain);
 
 	return ret;
 }
 
-static int qcom_ipcc_remove(struct platform_device *pdev)
+static void qcom_ipcc_remove(struct platform_device *pdev)
 {
 	struct qcom_ipcc *ipcc = platform_get_drvdata(pdev);
 
-	unregister_pm_notifier(&ipcc->hibernate_notif_block);
-	disable_irq_wake(ipcc->irq);
 	irq_domain_remove(ipcc->irq_domain);
-
-	return 0;
 }
 
 static const struct of_device_id qcom_ipcc_of_match[] = {
@@ -426,7 +347,7 @@ static const struct dev_pm_ops qcom_ipcc_dev_pm_ops = {
 
 static struct platform_driver qcom_ipcc_driver = {
 	.probe = qcom_ipcc_probe,
-	.remove = qcom_ipcc_remove,
+	.remove_new = qcom_ipcc_remove,
 	.driver = {
 		.name = "qcom-ipcc",
 		.of_match_table = qcom_ipcc_of_match,

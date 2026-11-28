@@ -32,24 +32,10 @@ static inline void free_partition(struct mtd_info *mtd)
 	kfree(mtd);
 }
 
-void part_fill_badblockstats(struct mtd_info *mtd)
+void release_mtd_partition(struct mtd_info *mtd)
 {
-	uint64_t offs = 0;
-	struct mtd_info *parent = mtd->parent;
-	struct mtd_info *master = mtd_get_master(parent);
-
-	if (master->_block_isbad) {
-		mtd->ecc_stats.badblocks = 0;
-		mtd->ecc_stats.bbtblocks = 0;
-
-		while (offs < mtd->part.size) {
-			if (mtd_block_isreserved(mtd, offs))
-				mtd->ecc_stats.bbtblocks++;
-			else if (mtd_block_isbad(mtd, offs))
-				mtd->ecc_stats.badblocks++;
-			offs += mtd->erasesize;
-		}
-	}
+	WARN_ON(!list_empty(&mtd->part.node));
+	free_partition(mtd);
 }
 
 static struct mtd_info *allocate_partition(struct mtd_info *parent,
@@ -217,9 +203,17 @@ static struct mtd_info *allocate_partition(struct mtd_info *parent,
 	child->ecc_strength = parent->ecc_strength;
 	child->bitflip_threshold = parent->bitflip_threshold;
 
-#ifndef CONFIG_MTD_LAZYECCSTATS
-	part_fill_badblockstats(child);
-#endif
+	if (master->_block_isbad) {
+		uint64_t offs = 0;
+
+		while (offs < child->part.size) {
+			if (mtd_block_isreserved(child, offs))
+				child->ecc_stats.bbtblocks++;
+			else if (mtd_block_isbad(child, offs))
+				child->ecc_stats.badblocks++;
+			offs += child->erasesize;
+		}
+	}
 
 out_register:
 	return child;
@@ -321,12 +315,10 @@ static int __mtd_del_partition(struct mtd_info *mtd)
 
 	sysfs_remove_files(&mtd->dev.kobj, mtd_partition_attrs);
 
+	list_del_init(&mtd->part.node);
 	err = del_mtd_device(mtd);
 	if (err)
 		return err;
-
-	list_del(&mtd->part.node);
-	free_partition(mtd);
 
 	return 0;
 }
@@ -338,7 +330,6 @@ static int __mtd_del_partition(struct mtd_info *mtd)
 static int __del_mtd_partitions(struct mtd_info *mtd)
 {
 	struct mtd_info *child, *next;
-	LIST_HEAD(tmp_list);
 	int ret, err = 0;
 
 	list_for_each_entry_safe(child, next, &mtd->partitions, part.node) {
@@ -346,6 +337,7 @@ static int __del_mtd_partitions(struct mtd_info *mtd)
 			__del_mtd_partitions(child);
 
 		pr_info("Deleting %s MTD partition\n", child->name);
+		list_del_init(&child->part.node);
 		ret = del_mtd_device(child);
 		if (ret < 0) {
 			pr_err("Error when deleting partition \"%s\" (%d)\n",
@@ -353,9 +345,6 @@ static int __del_mtd_partitions(struct mtd_info *mtd)
 			err = ret;
 			continue;
 		}
-
-		list_del(&child->part.node);
-		free_partition(child);
 	}
 
 	return err;
@@ -436,8 +425,15 @@ int add_mtd_partitions(struct mtd_info *parent,
 
 		mtd_add_partition_attrs(child);
 
-		/* Look for subpartitions */
-		parse_mtd_partitions(child, parts[i].types, NULL);
+		/* Look for subpartitions (skip if no maching parser found) */
+		ret = parse_mtd_partitions(child, parts[i].types, NULL);
+		if (ret < 0 && ret == -ENOENT) {
+			pr_debug("Skip parsing subpartitions: %d\n", ret);
+			continue;
+		} else if (ret < 0) {
+			pr_err("Failed to parse subpartitions: %d\n", ret);
+			goto err_del_partitions;
+		}
 
 		cur_offset = child->part.offset + child->part.size;
 	}

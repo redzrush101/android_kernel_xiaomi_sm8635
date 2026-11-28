@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
-#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -14,55 +12,34 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/soc/qcom/irq.h>
 #include <linux/spinlock.h>
-#include <linux/suspend.h>
-#include <linux/syscore_ops.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 
-#include <linux/qcom_scm.h>
-#include <linux/ipc_logging.h>
-
-#define PDC_IPC_LOG_SZ		2
 #define PDC_MAX_GPIO_IRQS	256
 
+/* Valid only on HW version < 3.2 */
 #define IRQ_ENABLE_BANK		0x10
 #define IRQ_i_CFG		0x110
+
+/* Valid only on HW version >= 3.2 */
 #define IRQ_i_CFG_IRQ_ENABLE	3
-#define IRQ_i_CFG_TYPE_MASK	0x7
 
-#define VERSION			0x1000
-#define MAJOR_VER_MASK		0xFF
-#define MAJOR_VER_SHIFT		16
-#define MINOR_VER_MASK		0xFF
-#define MINOR_VER_SHIFT		8
+#define IRQ_i_CFG_TYPE_MASK	GENMASK(2, 0)
 
-struct pdc_irq_info {
-	u32 type;
-	bool set;
-	u32 enabled;
-};
-static struct pdc_irq_info pdc_irq_config[PDC_MAX_GPIO_IRQS];
+#define PDC_VERSION_REG		0x1000
+
+/* Notable PDC versions */
+#define PDC_VERSION_3_2		0x30200
 
 struct pdc_pin_region {
 	u32 pin_base;
 	u32 parent_base;
 	u32 cnt;
-};
-
-struct spi_cfg_regs {
-	union {
-		u64 start;
-		void __iomem *base;
-	};
-	resource_size_t size;
-	bool scm_io;
 };
 
 #define pin_to_hwirq(r, p)	((r)->parent_base + (p) - (r)->pin_base)
@@ -71,63 +48,7 @@ static DEFINE_RAW_SPINLOCK(pdc_lock);
 static void __iomem *pdc_base;
 static struct pdc_pin_region *pdc_region;
 static int pdc_region_cnt;
-static struct spi_cfg_regs *spi_cfg;
-static void *pdc_ipc_log;
-static bool enable_in_cfg;
-
-static u32 __spi_pin_read(unsigned int pin)
-{
-	void __iomem *cfg_reg = spi_cfg->base + pin * 4;
-	u64 scm_cfg_reg = spi_cfg->start + pin * 4;
-
-	if (spi_cfg->scm_io) {
-		unsigned int val;
-
-		qcom_scm_io_readl(scm_cfg_reg, &val);
-		return val;
-	} else {
-		return readl(cfg_reg);
-	}
-}
-
-static void __spi_pin_write(unsigned int pin, unsigned int val)
-{
-	void __iomem *cfg_reg = spi_cfg->base + pin * 4;
-	u64 scm_cfg_reg = spi_cfg->start + pin * 4;
-
-	if (spi_cfg->scm_io)
-		qcom_scm_io_writel(scm_cfg_reg, val);
-	else
-		writel(val, cfg_reg);
-}
-
-static int spi_configure_type(irq_hw_number_t hwirq, unsigned int type)
-{
-	int spi = hwirq - 32;
-	u32 pin = spi / 32;
-	u32 mask = BIT(spi % 32);
-	u32 val;
-	unsigned long flags;
-
-	if (!spi_cfg)
-		return 0;
-
-	if (pin * 4 > spi_cfg->size)
-		return -EFAULT;
-
-	raw_spin_lock_irqsave(&pdc_lock, flags);
-	val = __spi_pin_read(pin);
-	val &= ~mask;
-	if (type & IRQ_TYPE_LEVEL_MASK)
-		val |= mask;
-	__spi_pin_write(pin, val);
-	ipc_log_string(pdc_ipc_log,
-		       "SPI config: GIC-SPI=%d (reg=%d,bit=%d) val=%d",
-		       spi, pin, spi % 32, type & IRQ_TYPE_LEVEL_MASK);
-	raw_spin_unlock_irqrestore(&pdc_lock, flags);
-
-	return 0;
-}
+static unsigned int pdc_version;
 
 static void pdc_reg_write(int reg, u32 i, u32 val)
 {
@@ -143,10 +64,12 @@ static void __pdc_enable_intr(int pin_out, bool on)
 {
 	unsigned long enable;
 
-	if (!enable_in_cfg) {
+	if (pdc_version < PDC_VERSION_3_2) {
 		u32 index, mask;
+
 		index = pin_out / 32;
 		mask = pin_out % 32;
+
 		enable = pdc_reg_read(IRQ_ENABLE_BANK, index);
 		__assign_bit(mask, &enable, on);
 		pdc_reg_write(IRQ_ENABLE_BANK, index, enable);
@@ -155,8 +78,6 @@ static void __pdc_enable_intr(int pin_out, bool on)
 		__assign_bit(IRQ_i_CFG_IRQ_ENABLE, &enable, on);
 		pdc_reg_write(IRQ_i_CFG, pin_out, enable);
 	}
-
-	pdc_irq_config[pin_out].enabled = on;
 }
 
 static void pdc_enable_intr(struct irq_data *d, bool on)
@@ -166,7 +87,6 @@ static void pdc_enable_intr(struct irq_data *d, bool on)
 	raw_spin_lock_irqsave(&pdc_lock, flags);
 	__pdc_enable_intr(d->hwirq, on);
 	raw_spin_unlock_irqrestore(&pdc_lock, flags);
-	ipc_log_string(pdc_ipc_log, "PIN=%lu enable=%d", d->hwirq, on);
 }
 
 static void qcom_pdc_gic_disable(struct irq_data *d)
@@ -217,7 +137,6 @@ enum pdc_irq_config_bits {
  */
 static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 {
-	int parent_hwirq = d->parent_data->hwirq;
 	enum pdc_irq_config_bits pdc_type;
 	enum pdc_irq_config_bits old_pdc_type;
 	int ret;
@@ -249,16 +168,6 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 	old_pdc_type = pdc_reg_read(IRQ_i_CFG, d->hwirq);
 	pdc_type |= (old_pdc_type & ~IRQ_i_CFG_TYPE_MASK);
 	pdc_reg_write(IRQ_i_CFG, d->hwirq, pdc_type);
-	ipc_log_string(pdc_ipc_log, "Set type: PIN=%lu pdc_type=%d gic_type=%d",
-		       d->hwirq, pdc_type, type);
-
-	pdc_irq_config[d->hwirq].type = pdc_type;
-	pdc_irq_config[d->hwirq].set = true;
-
-	/* Additionally, configure (only) the GPIO in the f/w */
-	ret = spi_configure_type(parent_hwirq, type);
-	if (ret)
-		return ret;
 
 	ret = irq_chip_set_type_parent(d, type);
 	if (ret)
@@ -297,71 +206,6 @@ static struct irq_chip qcom_pdc_gic_chip = {
 	.irq_set_vcpu_affinity	= irq_chip_set_vcpu_affinity_parent,
 	.irq_set_affinity	= irq_chip_set_affinity_parent,
 };
-
-#if IS_ENABLED(CONFIG_HIBERNATION) || IS_ENABLED(CONFIG_DEEPSLEEP)
-static bool pdc_save_restore;
-
-static int pdc_suspend_notifier(struct notifier_block *nb,
-				unsigned long event, void *dummy)
-{
-	if (event == PM_HIBERNATION_PREPARE)
-		pdc_save_restore = true;
-	else if (event == PM_POST_HIBERNATION)
-		pdc_save_restore = false;
-	else if (event == PM_SUSPEND_PREPARE && (pm_suspend_target_state == PM_SUSPEND_MEM))
-		pdc_save_restore = true;
-	else if (event == PM_POST_SUSPEND && (pm_suspend_target_state == PM_SUSPEND_MEM))
-		pdc_save_restore = false;
-
-	return NOTIFY_OK;
-}
-
-static void pdc_resume(void)
-{
-	int i;
-	u32 config;
-
-	if (!pdc_save_restore)
-		return;
-
-	for (i = 0; i < PDC_MAX_GPIO_IRQS; i++) {
-		if (pdc_irq_config[i].set) {
-			pdc_reg_write(IRQ_i_CFG, i, pdc_irq_config[i].type);
-
-			do {
-				config = pdc_reg_read(IRQ_i_CFG, i);
-				if (config == pdc_irq_config[i].type)
-					break;
-				udelay(5);
-			} while (1);
-
-			if (pdc_irq_config[i].enabled)
-				__pdc_enable_intr(i, true);
-		}
-	}
-}
-
-static struct notifier_block pdc_notifier_block = {
-	.notifier_call = pdc_suspend_notifier,
-};
-
-static struct syscore_ops pdc_syscore_ops = {
-	.resume = pdc_resume,
-};
-
-static int pdc_init_save_restore_config(void)
-{
-	u32 ret;
-
-	register_syscore_ops(&pdc_syscore_ops);
-
-	ret = register_pm_notifier(&pdc_notifier_block);
-	if (ret)
-		unregister_syscore_ops(&pdc_syscore_ops);
-
-	return ret;
-}
-#endif
 
 static struct pdc_pin_region *get_pin_region(int pin)
 {
@@ -414,7 +258,6 @@ static int qcom_pdc_alloc(struct irq_domain *domain, unsigned int virq,
 	parent_fwspec.param[1]    = pin_to_hwirq(region, hwirq);
 	parent_fwspec.param[2]    = type;
 
-	ipc_log_string(pdc_ipc_log, "Alloc: PIN=%lu", hwirq);
 	return irq_domain_alloc_irqs_parent(domain, virq, nr_irqs,
 					    &parent_fwspec);
 }
@@ -464,28 +307,30 @@ static int pdc_setup_pin_mapping(struct device_node *np)
 	return 0;
 }
 
+#define QCOM_PDC_SIZE 0x30000
+
 static int qcom_pdc_init(struct device_node *node, struct device_node *parent)
 {
 	struct irq_domain *parent_domain, *pdc_domain;
+	resource_size_t res_size;
 	struct resource res;
 	int ret;
-	u32 version, major_ver, minor_ver;
 
-	pdc_base = of_iomap(node, 0);
+	/* compat with old sm8150 DT which had very small region for PDC */
+	if (of_address_to_resource(node, 0, &res))
+		return -EINVAL;
+
+	res_size = max_t(resource_size_t, resource_size(&res), QCOM_PDC_SIZE);
+	if (res_size > resource_size(&res))
+		pr_warn("%pOF: invalid reg size, please fix DT\n", node);
+
+	pdc_base = ioremap(res.start, res_size);
 	if (!pdc_base) {
 		pr_err("%pOF: unable to map PDC registers\n", node);
 		return -ENXIO;
 	}
 
-	version = pdc_reg_read(VERSION, 0);
-	major_ver = version & (MAJOR_VER_MASK << MAJOR_VER_SHIFT);
-	major_ver >>= MAJOR_VER_SHIFT;
-	minor_ver = version & (MINOR_VER_MASK << MINOR_VER_SHIFT);
-	minor_ver >>= MINOR_VER_SHIFT;
-	if (major_ver >= 3)
-		enable_in_cfg = true;
-	else
-		enable_in_cfg = false;
+	pdc_version = pdc_reg_read(PDC_VERSION_REG, 0);
 
 	parent_domain = irq_find_host(parent);
 	if (!parent_domain) {
@@ -500,27 +345,6 @@ static int qcom_pdc_init(struct device_node *node, struct device_node *parent)
 		goto fail;
 	}
 
-	ret = of_address_to_resource(node, 1, &res);
-	if (!ret) {
-		spi_cfg = kcalloc(1, sizeof(*spi_cfg), GFP_KERNEL);
-		if (!spi_cfg) {
-			ret = -ENOMEM;
-			goto fail;
-		}
-		spi_cfg->scm_io = of_find_property(node,
-						   "qcom,scm-spi-cfg", NULL);
-		spi_cfg->size = resource_size(&res);
-		if (spi_cfg->scm_io) {
-			spi_cfg->start = res.start;
-		} else {
-			spi_cfg->base = ioremap(res.start, spi_cfg->size);
-			if (!spi_cfg->base) {
-				ret = -ENOMEM;
-				goto fail;
-			}
-		}
-	}
-
 	pdc_domain = irq_domain_create_hierarchy(parent_domain,
 					IRQ_DOMAIN_FLAG_QCOM_PDC_WAKEUP,
 					PDC_MAX_GPIO_IRQS,
@@ -529,25 +353,15 @@ static int qcom_pdc_init(struct device_node *node, struct device_node *parent)
 	if (!pdc_domain) {
 		pr_err("%pOF: PDC domain add failed\n", node);
 		ret = -ENOMEM;
-		if (spi_cfg && spi_cfg->base)
-			iounmap(spi_cfg->base);
 		goto fail;
 	}
 
 	irq_domain_update_bus_token(pdc_domain, DOMAIN_BUS_WAKEUP);
 
-#if IS_ENABLED(CONFIG_HIBERNATION) || IS_ENABLED(CONFIG_DEEPSLEEP)
-	pdc_init_save_restore_config();
-#endif
-
-	pdc_ipc_log = ipc_log_context_create(PDC_IPC_LOG_SZ, "pdc", 0);
 	return 0;
 
 fail:
-	if (spi_cfg)
-		kfree(spi_cfg);
-	if (pdc_region)
-		kfree(pdc_region);
+	kfree(pdc_region);
 	iounmap(pdc_base);
 	return ret;
 }

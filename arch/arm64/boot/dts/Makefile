@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
-dtstree	:= $(srctree)/$(src)
-
-vendor  := $(dtstree)/vendor
-ifeq "$(wildcard $(vendor)/Makefile)" ""
 subdir-y += actions
+subdir-y += airoha
 subdir-y += allwinner
 subdir-y += altera
 subdir-y += amazon
@@ -31,12 +28,9 @@ subdir-y += renesas
 subdir-y += rockchip
 subdir-y += socionext
 subdir-y += sprd
+subdir-y += st
 subdir-y += synaptics
 subdir-y += tesla
 subdir-y += ti
 subdir-y += toshiba
 subdir-y += xilinx
-
-else
-	subdir-y += vendor
-endif

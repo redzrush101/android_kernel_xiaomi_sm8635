@@ -201,6 +201,16 @@ config CFG80211_WEXT_EXPORT
 	  Drivers should select this option if they require cfg80211's
 	  wext compatibility symbols to be exported.
 
+config CFG80211_KUNIT_TEST
+	tristate "KUnit tests for cfg80211" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	depends on CFG80211
+	default KUNIT_ALL_TESTS
+	help
+	  Enable this option to test cfg80211 functions with kunit.
+
+	  If unsure, say N.
+
 endif # CFG80211
 
 config LIB80211
@@ -235,14 +245,3 @@ config LIB80211_DEBUG
 	  from lib80211.
 
 	  If unsure, say N.
-
-config CORE_REGDB
-	bool "kernel support for regulatory database"
-	default n
-	help
-	  Enable this if the kernel is supposed to have regulatory.db
-	  available for core hint.
-
-	  Once this is disabled, kernel will not probe for regulatory.db
-	  on startup, and any programs using NL80211_CMD_RELOAD_REGDB
-	  will be unable to get regulatory.db reloaded.

@@ -1076,7 +1076,7 @@ static void emac_receive_skb(struct emac_rx_queue *rx_q,
 	if (vlan_flag) {
 		u16 vlan;
 
-		vlan = ((((vlan_tag) >> 8) & 0xFF) | (((vlan_tag) & 0xFF) << 8));
+		EMAC_TAG_TO_VLAN(vlan_tag, vlan);
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), vlan);
 	}
 
@@ -1260,8 +1260,11 @@ static int emac_tso_csum(struct emac_adapter *adpt,
 		if (skb->protocol == htons(ETH_P_IP)) {
 			u32 pkt_len = ((unsigned char *)ip_hdr(skb) - skb->data)
 				       + ntohs(ip_hdr(skb)->tot_len);
-			if (skb->len > pkt_len)
-				pskb_trim(skb, pkt_len);
+			if (skb->len > pkt_len) {
+				ret = pskb_trim(skb, pkt_len);
+				if (unlikely(ret))
+					return ret;
+			}
 		}
 
 		hdr_len = skb_tcp_all_headers(skb);
@@ -1449,8 +1452,7 @@ netdev_tx_t emac_mac_tx_buf_send(struct emac_adapter *adpt,
 	if (skb_vlan_tag_present(skb)) {
 		u16 tag;
 
-		tag = (((skb_vlan_tag_get(skb) >> 8) & 0xFF) |
-		       ((skb_vlan_tag_get(skb) & 0xFF) << 8));
+		EMAC_VLAN_TO_TAG(skb_vlan_tag_get(skb), tag);
 		TPD_CVLAN_TAG_SET(&tpd, tag);
 		TPD_INSTC_SET(&tpd, 1);
 	}
